@@ -1,15 +1,64 @@
-"""Webcam tracker;
-  Install:  pip install "opencv-contrib-python<5"""
+"""Webcam tracker: faces, hands, motion, or an object you select.
+
+Install:  pip install "opencv-contrib-python<5" mediapipe
+Run:      python webcamtracker.py             (use --camera 1 for another camera)
+
+Keys:  f = faces   m = motion   h = hands   o = select an object
+       t = clear trail          q or Esc = quit
+"""
 import argparse
+import os
+import time
+import urllib.request
 from collections import deque
 
-try:
-    import cv2  # type: ignore[import-not-found]
-except ModuleNotFoundError:
-    raise SystemExit('Missing dependency: run "pip install opencv-contrib-python"')
+import cv2
+import mediapipe as mp
 
 WINDOW = "Webcam Tracker"
 GREEN, RED = (0, 255, 0), (0, 0, 255)
+
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/1/hand_landmarker.task")
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
+
+# Point pairs to join: thumb, fingers and the outline of the palm
+BONES = [(0, 1), (1, 2), (2, 3), (3, 4),
+         (0, 5), (5, 6), (6, 7), (7, 8),
+         (9, 10), (10, 11), (11, 12),
+         (13, 14), (14, 15), (15, 16),
+         (0, 17), (17, 18), (18, 19), (19, 20),
+         (5, 9), (9, 13), (13, 17)]
+
+
+def create_hand_landmarker():
+    if not os.path.exists(MODEL_PATH):
+        print("Downloading the hand model (first run only)...")
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH + ".part")
+        os.replace(MODEL_PATH + ".part", MODEL_PATH)
+    return mp.tasks.vision.HandLandmarker.create_from_options(
+        mp.tasks.vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=MODEL_PATH),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO,
+            num_hands=2))
+
+
+def draw_hands(frame, landmarker):
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    result = landmarker.detect_for_video(image, time.monotonic_ns() // 1_000_000)
+
+    h, w = frame.shape[:2]
+    boxes = []
+    for hand in result.hand_landmarks:
+        points = [(int(p.x * w), int(p.y * h)) for p in hand]
+        for a, b in BONES:
+            cv2.line(frame, points[a], points[b], (255, 255, 255), 2)
+        for point in points:
+            cv2.circle(frame, point, 5, RED, -1)
+        xs, ys = zip(*points)
+        boxes.append((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)))
+    return boxes
 
 
 def detect_faces(frame, cascade):
@@ -37,8 +86,9 @@ def main():
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     subtractor = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=40)
     tracker = None
+    landmarker = None
     mode = "face"
-    trail = deque(maxlen=100)
+    trail = deque(maxlen=40)
 
     try:
         while True:
@@ -53,6 +103,8 @@ def main():
                 boxes = detect_faces(frame, cascade)
             elif mode == "motion":
                 boxes = detect_motion(frame, subtractor)
+            elif mode == "hand":
+                boxes = draw_hands(frame, landmarker)
             else:
                 found, box = tracker.update(frame)
                 boxes = [tuple(map(int, box))] if found else []
@@ -68,7 +120,7 @@ def main():
             elif trail:
                 trail.popleft()
             for start, end in zip(trail, list(trail)[1:]):
-                cv2.line(frame, start, end, GREEN, 2)
+                cv2.line(frame, start, end, RED, 2)
 
             cv2.putText(frame, f"Mode: {mode} ({len(boxes)}){status}", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, GREEN, 2)
@@ -82,6 +134,10 @@ def main():
                 trail.clear()
             elif key == ord("m"):
                 mode = "motion"
+                trail.clear()
+            elif key == ord("h"):
+                landmarker = landmarker or create_hand_landmarker()
+                mode = "hand"
                 trail.clear()
             elif key == ord("t"):
                 trail.clear()
@@ -98,6 +154,8 @@ def main():
                     mode = "object"
                     trail.clear()
     finally:
+        if landmarker:
+            landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
 
